@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import app from '../worker/index.js';
+const env={SOURCE_ENCRYPTION_KEY:'test-only-no-production-secret',FETCH_UPSTREAM:async input=>{
+ const u=new URL(input);
+ if(u.pathname==='/redirect')return new Response(null,{status:302,headers:{Location:'http://127.0.0.1/private'}});
+ if(u.pathname==='/a.m3u'||u.pathname==='/b.m3u')return new Response('#EXTM3U\n#EXTINF:-1 group-title="'+(u.pathname.startsWith('/a')?'Ulusal':'Haber')+'",'+(u.pathname.startsWith('/a')?'Kanal A':'Kanal B')+'\nhttps://provider.test/live/demo/demo/'+(u.pathname.startsWith('/a')?'a':'b')+'.ts\n');
+ if(u.pathname.endsWith('.m3u8'))return new Response('#EXTM3U\n#EXTINF:8,\nsegment.ts\n',{headers:{'Content-Type':'application/vnd.apple.mpegurl'}});
+ if(u.pathname.endsWith('segment.ts'))return new Response(new Uint8Array([71,0,0,0,71]),{headers:{'Content-Type':'video/mp2t'}});
+ throw Error('Unexpected test request');
+}};
+const run=(path,options={})=>app.fetch(new Request('https://app.test'+path,options),env,{});
+async function connect(url){const r=await run('/api/source/connect',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://app.test'},body:JSON.stringify({url})});return {status:r.status,data:await r.json()};}
+assert.equal((await run('/api/catalog')).status,401);
+assert.equal((await connect('http://127.0.0.1/list')).status,400);
+assert.equal((await connect('https://provider.test/redirect')).status,400);
+assert.equal((await run('/api/source/connect',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://other.test'},body:'{}'})).status,403);
+const a=await connect('https://provider.test/a.m3u');
+assert.equal(a.status,200);assert.equal(a.data.totals.live,1);
+assert.ok(!a.data.token.includes('provider.test'));
+const headers={'X-Source-Token':a.data.token};
+const listA=await (await run('/api/catalog',{headers})).json();
+assert.equal(listA.items[0].name,'Kanal A');assert.equal(listA.items[0].url,undefined);
+const b=await connect('https://provider.test/b.m3u');
+const listB=await (await run('/api/catalog',{headers:{'X-Source-Token':b.data.token}})).json();
+assert.equal(listB.items[0].name,'Kanal B');assert.notEqual(listA.items[0].id,listB.items[0].id);
+const restored=await (await run('/api/catalog',{headers})).json();assert.equal(restored.items[0].name,'Kanal A');
+const play=await run('/api/play/'+listA.items[0].id+'?format=hls&source='+encodeURIComponent(a.data.token));
+assert.equal(play.status,200);const manifest=await play.text();assert.ok(!manifest.includes('provider.test'));assert.ok(!manifest.includes('/demo/'));
+const mediaPath=manifest.split('\n').find(x=>x.startsWith('/api/relay/'));
+const media=await run(mediaPath);assert.equal(media.status,200);assert.equal(new Uint8Array(await media.arrayBuffer())[0],71);
+assert.equal((await run('/api/relay/'+a.data.token)).status,401);
+const mediaToken=mediaPath.split('/').pop();assert.equal((await run('/api/catalog',{headers:{'X-Source-Token':mediaToken}})).status,401);
+assert.equal((await run('/api/catalog',{headers:{'X-Source-Token':'invalid'}})).status,401);
+console.log('Source switching, private URL rejection, source/media ticket isolation and HLS relay passed.');
